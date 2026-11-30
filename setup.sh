@@ -1,0 +1,310 @@
+#!/usr/bin/env bash
+#
+# Mitigata GCP onboarding — grants Mitigata's per-tenant scanner service account
+# read-only access to your Google Cloud projects. Run it in Cloud Shell.
+#
+# You create NO service account and NO key. This script only:
+#   1. enables the read-only APIs the scanner calls, on each project in scope;
+#   2. adds read-only IAM role bindings for the Mitigata service account you pass.
+#
+# Usage:
+#   ./setup.sh --sa=org-<id>@<mitigata-project>.iam.gserviceaccount.com [scope] [--services=a,b]
+#
+# Scope (pick one; with none you get an interactive menu):
+#   --project=proj-a,proj-b    specific projects
+#   --folder=123456789         every project under a folder (recursively)
+#   --organization=123456789   every project in the organization
+#
+# Options:
+#   --services=compute.googleapis.com,...   enable only these APIs (default: all listed below)
+#   --skip-apis                             do not enable APIs, only grant roles
+#   --yes                                   do not ask for confirmation
+#
+# Safe to re-run: enabling an enabled API and adding an existing binding are no-ops.
+
+set -uo pipefail
+
+# --------------------------------------------------------------------------- config
+
+APIS=(
+  compute.googleapis.com
+  storage.googleapis.com
+  sqladmin.googleapis.com
+  bigquery.googleapis.com
+  dataproc.googleapis.com
+  container.googleapis.com
+  cloudkms.googleapis.com
+  iam.googleapis.com
+  cloudresourcemanager.googleapis.com
+  apikeys.googleapis.com
+  cloudasset.googleapis.com
+  logging.googleapis.com
+  monitoring.googleapis.com
+  securitycenter.googleapis.com
+  dns.googleapis.com
+  accesscontextmanager.googleapis.com
+  containeranalysis.googleapis.com
+  accessapproval.googleapis.com
+  essentialcontacts.googleapis.com
+  policyanalyzer.googleapis.com
+  serviceusage.googleapis.com
+  securitycentermanagement.googleapis.com
+)
+
+# Granted on each project, or once on the folder / organization (inherited).
+RESOURCE_ROLES=(
+  roles/viewer
+  roles/iam.securityReviewer
+  roles/cloudkms.viewer
+  roles/cloudasset.viewer
+  roles/serviceusage.apiKeysViewer
+  roles/securitycenter.findingsViewer
+  roles/containeranalysis.occurrences.viewer
+  roles/accessapproval.viewer
+  roles/essentialcontacts.viewer
+  roles/policyanalyzer.activityAnalysisViewer
+  roles/securitycentermanagement.securityCenterServicesViewer
+  roles/browser
+)
+
+# Only grantable on an organization.
+ORG_ROLES=(
+  roles/accesscontextmanager.policyReader
+)
+
+SA_REGEX='^org-[a-f0-9]{24}@[a-z][a-z0-9-]{4,28}[a-z0-9]\.iam\.gserviceaccount\.com$'
+GCLOUD_API_BATCH=20   # `gcloud services enable` accepts at most 20 services per call
+
+# --------------------------------------------------------------------------- output
+
+if [[ -t 1 ]]; then
+  RED=$'\e[31m'; GREEN=$'\e[32m'; YELLOW=$'\e[33m'; BOLD=$'\e[1m'; RESET=$'\e[0m'
+else
+  RED=; GREEN=; YELLOW=; BOLD=; RESET=
+fi
+info() { printf '%s\n' "$*"; }
+ok()   { printf '%s✔%s %s\n' "$GREEN" "$RESET" "$*"; }
+warn() { printf '%s!%s %s\n' "$YELLOW" "$RESET" "$*" >&2; }
+err()  { printf '%s✘%s %s\n' "$RED" "$RESET" "$*" >&2; }
+die()  { err "$*"; exit 1; }
+
+FAILURES=()
+fail() { FAILURES+=("$*"); err "$*"; }
+
+# --------------------------------------------------------------------------- args
+
+SA=""; PROJECTS_ARG=""; FOLDER=""; ORG=""; SERVICES_ARG=""; SKIP_APIS=0; ASSUME_YES=0
+
+for arg in "$@"; do
+  case "$arg" in
+    --sa=*)           SA="${arg#*=}" ;;
+    --project=*)      PROJECTS_ARG="${arg#*=}" ;;
+    --folder=*)       FOLDER="${arg#*=}" ;;
+    --organization=*) ORG="${arg#*=}" ;;
+    --services=*)     SERVICES_ARG="${arg#*=}" ;;
+    --skip-apis)      SKIP_APIS=1 ;;
+    --yes|-y)         ASSUME_YES=1 ;;
+    -h|--help)        sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *)                die "Unknown argument: $arg (see --help)" ;;
+  esac
+done
+
+[[ -n "$SA" ]] || die "--sa is required. Copy the full command from the Mitigata console."
+[[ "$SA" =~ $SA_REGEX ]] || die "--sa '$SA' is not a Mitigata scanner service account. Copy it from the Mitigata console."
+
+scope_count=0
+[[ -n "$PROJECTS_ARG" ]] && ((scope_count++))
+[[ -n "$FOLDER" ]] && ((scope_count++))
+[[ -n "$ORG" ]] && ((scope_count++))
+(( scope_count <= 1 )) || die "Pass only one of --project, --folder, --organization."
+
+[[ -z "$FOLDER" || "$FOLDER" =~ ^[0-9]+$ ]] || die "--folder must be a numeric folder id."
+[[ -z "$ORG" || "$ORG" =~ ^[0-9]+$ ]] || die "--organization must be a numeric organization id."
+
+if [[ -n "$SERVICES_ARG" ]]; then
+  IFS=',' read -r -a APIS <<< "$SERVICES_ARG"
+  for a in "${APIS[@]}"; do
+    [[ "$a" =~ ^[a-z0-9.-]+\.googleapis\.com$ ]] || die "--services: '$a' is not an API name (e.g. compute.googleapis.com)."
+  done
+fi
+
+command -v gcloud >/dev/null || die "gcloud not found. Run this in Cloud Shell."
+ACTIVE_ACCOUNT="$(gcloud config get-value account 2>/dev/null)"
+[[ -n "$ACTIVE_ACCOUNT" ]] || die "No active gcloud account. Run 'gcloud auth login' first."
+
+# --------------------------------------------------------------------------- interactive scope
+
+if (( scope_count == 0 )); then
+  [[ -t 0 ]] || die "No scope given and no terminal for the menu. Pass --project, --folder or --organization."
+  info ""
+  info "${BOLD}What should Mitigata scan?${RESET}"
+  info "  1) One or more projects"
+  info "  2) Every project under a folder"
+  info "  3) Every project in the organization"
+  read -r -p "Choose 1-3: " choice
+  case "$choice" in
+    1)
+      current="$(gcloud config get-value project 2>/dev/null)"
+      read -r -p "Project ids, comma-separated [${current}]: " PROJECTS_ARG
+      PROJECTS_ARG="${PROJECTS_ARG:-$current}"
+      [[ -n "$PROJECTS_ARG" ]] || die "No project given."
+      ;;
+    2)
+      gcloud resource-manager folders list --organization="$(gcloud organizations list --format='value(name)' --limit=1 2>/dev/null)" \
+        --format='table(name.basename():label=FOLDER_ID, displayName)' 2>/dev/null || true
+      read -r -p "Folder id: " FOLDER
+      [[ "$FOLDER" =~ ^[0-9]+$ ]] || die "Folder id must be numeric."
+      ;;
+    3)
+      gcloud organizations list --format='table(name.basename():label=ORG_ID, displayName)' 2>/dev/null || true
+      read -r -p "Organization id: " ORG
+      [[ "$ORG" =~ ^[0-9]+$ ]] || die "Organization id must be numeric."
+      ;;
+    *) die "Invalid choice." ;;
+  esac
+fi
+
+# --------------------------------------------------------------------------- resolve projects
+
+PROJECTS=()
+
+list_folder_projects() {   # $1 = folder id; recurses into sub-folders
+  local folder="$1" sub
+  while read -r p; do [[ -n "$p" ]] && PROJECTS+=("$p"); done < <(
+    gcloud projects list --filter="parent.type=folder AND parent.id=$folder AND lifecycleState=ACTIVE" \
+      --format='value(projectId)' 2>/dev/null)
+  while read -r sub; do [[ -n "$sub" ]] && list_folder_projects "$sub"; done < <(
+    gcloud resource-manager folders list --folder="$folder" --format='value(name.basename())' 2>/dev/null)
+}
+
+if [[ -n "$PROJECTS_ARG" ]]; then
+  IFS=',' read -r -a PROJECTS <<< "$PROJECTS_ARG"
+elif [[ -n "$FOLDER" ]]; then
+  gcloud resource-manager folders describe "$FOLDER" >/dev/null 2>&1 || die "Folder $FOLDER not found or you cannot see it."
+  list_folder_projects "$FOLDER"
+elif [[ -n "$ORG" ]]; then
+  gcloud organizations describe "$ORG" >/dev/null 2>&1 || die "Organization $ORG not found or you cannot see it."
+  while read -r p; do [[ -n "$p" ]] && PROJECTS+=("$p"); done < <(
+    gcloud asset search-all-resources --scope="organizations/$ORG" \
+      --asset-types=cloudresourcemanager.googleapis.com/Project \
+      --query='state:ACTIVE' --format='value(additionalAttributes.projectId)' 2>/dev/null)
+  if (( ${#PROJECTS[@]} == 0 )); then
+    # Cloud Asset API may be off in the caller's project; fall back to what gcloud can list.
+    while read -r p; do [[ -n "$p" ]] && PROJECTS+=("$p"); done < <(
+      gcloud projects list --filter="lifecycleState=ACTIVE" --format='value(projectId)' 2>/dev/null)
+  fi
+fi
+
+for p in "${PROJECTS[@]}"; do
+  [[ "$p" =~ ^[a-z][a-z0-9-]{4,28}[a-z0-9]$ ]] || die "'$p' is not a valid project id."
+done
+(( ${#PROJECTS[@]} > 0 )) || die "No active projects found in the chosen scope."
+
+# Organization that owns the projects (for org-only roles when scope is project/folder).
+if [[ -z "$ORG" ]]; then
+  ORG="$(gcloud projects get-ancestors "${PROJECTS[0]}" --format='value(id,type)' 2>/dev/null \
+         | awk '$2=="organization"{print $1}')"
+fi
+
+# --------------------------------------------------------------------------- confirm
+
+info ""
+info "${BOLD}Mitigata GCP onboarding${RESET}"
+info "  Running as      : $ACTIVE_ACCOUNT"
+info "  Mitigata SA     : $SA"
+if   [[ -n "$FOLDER" ]];   then info "  Scope           : folder $FOLDER (${#PROJECTS[@]} projects)"
+elif [[ -n "$PROJECTS_ARG" ]]; then info "  Scope           : ${#PROJECTS[@]} project(s)"
+else                            info "  Scope           : organization $ORG (${#PROJECTS[@]} projects)"
+fi
+info "  Projects        : ${PROJECTS[*]}"
+(( SKIP_APIS )) || info "  APIs to enable  : ${#APIS[@]}"
+info "  Roles           : ${RESOURCE_ROLES[*]} ${ORG:+${ORG_ROLES[*]} (on org $ORG)}"
+info "  All roles are read-only. Nothing is created, changed or deleted in your resources."
+info ""
+
+if (( ! ASSUME_YES )); then
+  [[ -t 0 ]] || die "Pass --yes to run without a terminal."
+  read -r -p "Continue? [y/N] " yn
+  [[ "$yn" =~ ^[Yy]$ ]] || die "Aborted."
+fi
+
+# --------------------------------------------------------------------------- helpers
+
+MEMBER="serviceAccount:$SA"
+
+grant() {   # $1 = projects|folders|organizations  $2 = id  $3 = role
+  local kind="$1" id="$2" role="$3" out
+  case "$kind" in
+    projects)      out="$(gcloud projects add-iam-policy-binding "$id" --member="$MEMBER" --role="$role" --condition=None --quiet 2>&1 >/dev/null)" ;;
+    folders)       out="$(gcloud resource-manager folders add-iam-policy-binding "$id" --member="$MEMBER" --role="$role" --condition=None --quiet 2>&1 >/dev/null)" ;;
+    organizations) out="$(gcloud organizations add-iam-policy-binding "$id" --member="$MEMBER" --role="$role" --condition=None --quiet 2>&1 >/dev/null)" ;;
+  esac
+  if [[ $? -eq 0 ]]; then
+    ok "$role on $kind/$id"
+  else
+    fail "$role on $kind/$id: $(tail -n1 <<< "$out")"
+  fi
+}
+
+enable_apis() {   # $1 = project id
+  local project="$1" i out
+  for ((i = 0; i < ${#APIS[@]}; i += GCLOUD_API_BATCH)); do
+    if out="$(gcloud services enable "${APIS[@]:i:GCLOUD_API_BATCH}" --project="$project" --quiet 2>&1)"; then
+      ok "APIs batch $((i / GCLOUD_API_BATCH + 1)) enabled on $project"
+    else
+      fail "Enabling APIs on $project: $(tail -n1 <<< "$out")"
+    fi
+  done
+}
+
+# --------------------------------------------------------------------------- run
+
+info "${BOLD}1/2 Enabling APIs${RESET}"
+if (( SKIP_APIS )); then
+  info "  skipped (--skip-apis)"
+else
+  for p in "${PROJECTS[@]}"; do enable_apis "$p"; done
+fi
+
+info ""
+info "${BOLD}2/2 Granting read-only roles${RESET}"
+if [[ -n "$FOLDER" ]]; then
+  for r in "${RESOURCE_ROLES[@]}"; do grant folders "$FOLDER" "$r"; done
+elif [[ -n "$PROJECTS_ARG" ]]; then
+  for p in "${PROJECTS[@]}"; do
+    for r in "${RESOURCE_ROLES[@]}"; do grant projects "$p" "$r"; done
+  done
+else
+  for r in "${RESOURCE_ROLES[@]}"; do grant organizations "$ORG" "$r"; done
+fi
+
+if [[ -n "$ORG" ]]; then
+  for r in "${ORG_ROLES[@]}"; do
+    if ! gcloud organizations add-iam-policy-binding "$ORG" --member="$MEMBER" --role="$r" \
+         --condition=None --quiet >/dev/null 2>&1; then
+      # Optional: only the VPC Service Controls check needs it. Not a failure.
+      warn "$r on organizations/$ORG not granted (needs an organization admin). The VPC Service Controls check will be skipped."
+    else
+      ok "$r on organizations/$ORG"
+    fi
+  done
+else
+  warn "Projects have no organization; VPC Service Controls check will be skipped."
+fi
+
+# --------------------------------------------------------------------------- summary
+
+info ""
+if (( ${#FAILURES[@]} == 0 )); then
+  ok "${BOLD}Done.${RESET} Return to the Mitigata console and click \"Verify\"."
+  exit 0
+fi
+
+err "${BOLD}Finished with ${#FAILURES[@]} error(s):${RESET}"
+for f in "${FAILURES[@]}"; do err "  $f"; done
+info ""
+info "Most errors mean $ACTIVE_ACCOUNT lacks permission. You need, on each project/folder/organization in scope:"
+info "  - resourcemanager.*.setIamPolicy  (e.g. Project IAM Admin / Folder Admin / Organization Admin)"
+info "  - serviceusage.services.enable    (e.g. Service Usage Admin)"
+info "Fix and re-run the same command; it is safe to repeat."
+exit 1
