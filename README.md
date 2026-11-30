@@ -11,11 +11,14 @@ You create **no** service account and **no** key. The script only:
 ## Run it
 
 Open the **Connect GCP** screen in the Mitigata console, click **Open Cloud Shell**, then paste the
-command it shows:
+command it shows (click **Authorize** if Cloud Shell asks):
 
 ```bash
-bash setup.sh --sa=org-<your-id>@<mitigata-project>.iam.gserviceaccount.com
+curl -fsSL https://raw.githubusercontent.com/subrat1911/gcp-onboarding/main/setup.sh -o mitigata-gcp-setup.sh \
+  && bash mitigata-gcp-setup.sh --sa=org-<your-id>@<mitigata-project>.iam.gserviceaccount.com
 ```
+
+Read the script first if you like — it is short and only enables APIs and adds read-only role bindings.
 
 With no scope flag the script asks what to share. To skip the menu:
 

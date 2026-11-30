@@ -8,7 +8,7 @@
 #   2. adds read-only IAM role bindings for the Mitigata service account you pass.
 #
 # Usage:
-#   ./setup.sh --sa=org-<id>@<mitigata-project>.iam.gserviceaccount.com [scope] [--services=a,b]
+#   bash setup.sh --sa=org-<id>@<mitigata-project>.iam.gserviceaccount.com [scope] [--services=a,b]
 #
 # Scope (pick one; with none you get an interactive menu):
 #   --project=proj-a,proj-b    specific projects
@@ -130,7 +130,12 @@ fi
 
 command -v gcloud >/dev/null || die "gcloud not found. Run this in Cloud Shell."
 ACTIVE_ACCOUNT="$(gcloud config get-value account 2>/dev/null)"
-[[ -n "$ACTIVE_ACCOUNT" ]] || die "No active gcloud account. Run 'gcloud auth login' first."
+if [[ -z "$ACTIVE_ACCOUNT" ]]; then
+  # Cloud Shell asks "Authorize Cloud Shell" on the first credentialed call; make it now.
+  gcloud auth print-access-token >/dev/null 2>&1 || true
+  ACTIVE_ACCOUNT="$(gcloud config get-value account 2>/dev/null)"
+fi
+[[ -n "$ACTIVE_ACCOUNT" ]] || die "gcloud has no signed-in account. In Cloud Shell, click Authorize when asked; in an ephemeral or untrusted-repo session run 'gcloud auth login' first, then re-run this command."
 
 # --------------------------------------------------------------------------- interactive scope
 
