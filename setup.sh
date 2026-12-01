@@ -4,11 +4,14 @@
 # read-only access to your Google Cloud projects. Run it in Cloud Shell.
 #
 # You create NO service account and NO key. This script only:
-#   1. enables the read-only APIs the scanner calls, on each project in scope;
-#   2. adds read-only IAM role bindings for the Mitigata service account you pass.
+#   1. adds read-only IAM role bindings for the Mitigata service account you pass;
+#   2. reports (read-only) which of the APIs the scanner reads are already enabled.
+#
+# It never enables, disables or changes APIs or resources. Checks that need an API
+# you have not enabled are shown as "Not scanned" in Mitigata.
 #
 # Usage:
-#   bash setup.sh --sa=org-<id>@<mitigata-project>.iam.gserviceaccount.com [scope] [--services=a,b]
+#   bash setup.sh --sa=org-<id>@<mitigata-project>.iam.gserviceaccount.com [scope]
 #
 # Scope (pick one; with none you get an interactive menu):
 #   --project=proj-a,proj-b    specific projects
@@ -16,16 +19,15 @@
 #   --organization=123456789   every project in the organization
 #
 # Options:
-#   --services=compute.googleapis.com,...   enable only these APIs (default: all listed below)
-#   --skip-apis                             do not enable APIs, only grant roles
 #   --yes                                   do not ask for confirmation
 #
-# Safe to re-run: enabling an enabled API and adding an existing binding are no-ops.
+# Safe to re-run: adding an existing binding is a no-op.
 
 set -uo pipefail
 
 # --------------------------------------------------------------------------- config
 
+# APIs the scanner reads. Only REPORTED (enabled or not) — never enabled by this script.
 APIS=(
   compute.googleapis.com
   storage.googleapis.com
@@ -73,7 +75,6 @@ ORG_ROLES=(
 )
 
 SA_REGEX='^org-[a-f0-9]{24}@[a-z][a-z0-9-]{4,28}[a-z0-9]\.iam\.gserviceaccount\.com$'
-GCLOUD_API_BATCH=20   # `gcloud services enable` accepts at most 20 services per call
 
 # --------------------------------------------------------------------------- output
 
@@ -93,7 +94,7 @@ fail() { FAILURES+=("$*"); err "$*"; }
 
 # --------------------------------------------------------------------------- args
 
-SA=""; PROJECTS_ARG=""; FOLDER=""; ORG=""; SERVICES_ARG=""; SKIP_APIS=0; ASSUME_YES=0
+SA=""; PROJECTS_ARG=""; FOLDER=""; ORG=""; ASSUME_YES=0
 
 for arg in "$@"; do
   case "$arg" in
@@ -101,8 +102,6 @@ for arg in "$@"; do
     --project=*)      PROJECTS_ARG="${arg#*=}" ;;
     --folder=*)       FOLDER="${arg#*=}" ;;
     --organization=*) ORG="${arg#*=}" ;;
-    --services=*)     SERVICES_ARG="${arg#*=}" ;;
-    --skip-apis)      SKIP_APIS=1 ;;
     --yes|-y)         ASSUME_YES=1 ;;
     -h|--help)        sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *)                die "Unknown argument: $arg (see --help)" ;;
@@ -120,13 +119,6 @@ scope_count=0
 
 [[ -z "$FOLDER" || "$FOLDER" =~ ^[0-9]+$ ]] || die "--folder must be a numeric folder id."
 [[ -z "$ORG" || "$ORG" =~ ^[0-9]+$ ]] || die "--organization must be a numeric organization id."
-
-if [[ -n "$SERVICES_ARG" ]]; then
-  IFS=',' read -r -a APIS <<< "$SERVICES_ARG"
-  for a in "${APIS[@]}"; do
-    [[ "$a" =~ ^[a-z0-9.-]+\.googleapis\.com$ ]] || die "--services: '$a' is not an API name (e.g. compute.googleapis.com)."
-  done
-fi
 
 command -v gcloud >/dev/null || die "gcloud not found. Run this in Cloud Shell."
 ACTIVE_ACCOUNT="$(gcloud config get-value account 2>/dev/null)"
@@ -222,9 +214,8 @@ elif [[ -n "$PROJECTS_ARG" ]]; then info "  Scope           : ${#PROJECTS[@]} pr
 else                            info "  Scope           : organization $ORG (${#PROJECTS[@]} projects)"
 fi
 info "  Projects        : ${PROJECTS[*]}"
-(( SKIP_APIS )) || info "  APIs to enable  : ${#APIS[@]}"
 info "  Roles           : ${RESOURCE_ROLES[*]} ${ORG:+${ORG_ROLES[*]} (on org $ORG)}"
-info "  All roles are read-only. Nothing is created, changed or deleted in your resources."
+info "  All roles are read-only. No API is enabled and nothing is created, changed or deleted."
 info ""
 
 if (( ! ASSUME_YES )); then
@@ -251,28 +242,25 @@ grant() {   # $1 = projects|folders|organizations  $2 = id  $3 = role
   fi
 }
 
-enable_apis() {   # $1 = project id
-  local project="$1" i out
-  for ((i = 0; i < ${#APIS[@]}; i += GCLOUD_API_BATCH)); do
-    if out="$(gcloud services enable "${APIS[@]:i:GCLOUD_API_BATCH}" --project="$project" --quiet 2>&1)"; then
-      ok "APIs batch $((i / GCLOUD_API_BATCH + 1)) enabled on $project"
-    else
-      fail "Enabling APIs on $project: $(tail -n1 <<< "$out")"
-    fi
+report_apis() {   # $1 = project id — read-only: lists which scanner APIs are already enabled
+  local project="$1" enabled a missing=()
+  if ! enabled="$(gcloud services list --enabled --project="$project" --format='value(config.name)' 2>/dev/null)"; then
+    warn "Could not list enabled APIs on $project (needs serviceusage.services.list); skipping the report."
+    return
+  fi
+  for a in "${APIS[@]}"; do
+    grep -qx "$a" <<< "$enabled" || missing+=("$a")
   done
+  ok "$project: $(( ${#APIS[@]} - ${#missing[@]} ))/${#APIS[@]} scanner APIs enabled"
+  if (( ${#missing[@]} > 0 )); then
+    info "    Not enabled (checks using them will show as \"Not scanned\"; Mitigata does not enable APIs):"
+    for a in "${missing[@]}"; do info "      - $a"; done
+  fi
 }
 
 # --------------------------------------------------------------------------- run
 
-info "${BOLD}1/2 Enabling APIs${RESET}"
-if (( SKIP_APIS )); then
-  info "  skipped (--skip-apis)"
-else
-  for p in "${PROJECTS[@]}"; do enable_apis "$p"; done
-fi
-
-info ""
-info "${BOLD}2/2 Granting read-only roles${RESET}"
+info "${BOLD}1/2 Granting read-only roles${RESET}"
 if [[ -n "$FOLDER" ]]; then
   for r in "${RESOURCE_ROLES[@]}"; do grant folders "$FOLDER" "$r"; done
 elif [[ -n "$PROJECTS_ARG" ]]; then
@@ -297,6 +285,10 @@ else
   warn "Projects have no organization; VPC Service Controls check will be skipped."
 fi
 
+info ""
+info "${BOLD}2/2 Checking which scanner APIs are enabled (read-only)${RESET}"
+for p in "${PROJECTS[@]}"; do report_apis "$p"; done
+
 # --------------------------------------------------------------------------- summary
 
 info ""
@@ -310,6 +302,5 @@ for f in "${FAILURES[@]}"; do err "  $f"; done
 info ""
 info "Most errors mean $ACTIVE_ACCOUNT lacks permission. You need, on each project/folder/organization in scope:"
 info "  - resourcemanager.*.setIamPolicy  (e.g. Project IAM Admin / Folder Admin / Organization Admin)"
-info "  - serviceusage.services.enable    (e.g. Service Usage Admin)"
 info "Fix and re-run the same command; it is safe to repeat."
 exit 1

@@ -5,8 +5,11 @@ Google Cloud projects, so Mitigata can run cloud security posture checks.
 
 You create **no** service account and **no** key. The script only:
 
-1. enables the read-only APIs the scanner uses on each project you choose, and
-2. adds read-only IAM role bindings for the Mitigata service account shown in your console.
+1. adds read-only IAM role bindings for the Mitigata service account shown in your console, and
+2. reports (read-only) which of the APIs the scanner reads are already enabled.
+
+It **never enables APIs** or changes any resource. Mitigata scans with the APIs you already have
+enabled; a check that needs an API you have not enabled is shown as **Not scanned**.
 
 ## Run it
 
@@ -18,7 +21,7 @@ curl -fsSL https://raw.githubusercontent.com/subrat1911/gcp-onboarding/main/setu
   && bash mitigata-gcp-setup.sh --sa=org-<your-id>@<mitigata-project>.iam.gserviceaccount.com
 ```
 
-Read the script first if you like — it is short and only enables APIs and adds read-only role bindings.
+Read the script first if you like — it is short and only adds read-only role bindings.
 
 With no scope flag the script asks what to share. To skip the menu:
 
@@ -28,10 +31,10 @@ With no scope flag the script asks what to share. To skip the menu:
 | `--folder=FOLDER_ID` | every project under the folder (and ones created later) |
 | `--organization=ORG_ID` | every project in the organization (and ones created later) |
 
-Options: `--services=a.googleapis.com,...` (enable only these APIs), `--skip-apis`, `--yes`.
+Option: `--yes` (skip the confirmation prompt).
 
-Run it as a user who can grant IAM roles and enable APIs on the chosen scope
-(e.g. Project IAM Admin + Service Usage Admin, or Owner). It is safe to re-run.
+Run it as a user who can grant IAM roles on the chosen scope (e.g. Project IAM Admin, Folder Admin
+or Organization Admin). It is safe to re-run.
 
 Then return to the console and click **Verify**.
 
