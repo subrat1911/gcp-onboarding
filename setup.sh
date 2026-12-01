@@ -138,15 +138,32 @@ if (( scope_count == 0 )); then
   # Printed by hand: gcloud's table printer switches to "KEY: value" blocks when output is captured
   # or the terminal is narrow, which is unreadable for a list like this.
   orgs_tsv="$(gcloud organizations list --format='value(name.basename(),displayName)' 2>/dev/null || true)"
+  # Top-level folders of each visible organization. Many organizations have none, and then the
+  # folder option is not offered at all.
+  folders_tsv=""
+  while IFS=$'\t' read -r org_id _; do
+    [[ -n "$org_id" ]] || continue
+    org_folders="$(gcloud resource-manager folders list --organization="$org_id" \
+      --format='value(name.basename(),displayName)' 2>/dev/null || true)"
+    [[ -n "$org_folders" ]] && folders_tsv+="${org_folders}"$'\n'
+  done <<< "$orgs_tsv"
   projects_tsv="$(gcloud projects list --filter="lifecycleState=ACTIVE" --sort-by=name,projectId --limit=101 \
     --format='value(name,projectId)' 2>/dev/null || true)"
-  if [[ -n "$orgs_tsv$projects_tsv" ]]; then
+  count_lines() { local n=0 line; while IFS= read -r line; do [[ -n "$line" ]] && ((++n)); done <<< "$1"; echo "$n"; }
+  org_count="$(count_lines "$orgs_tsv")"
+  folder_count="$(count_lines "$folders_tsv")"
+
+  if [[ -n "$orgs_tsv$folders_tsv$projects_tsv" ]]; then
     row_fmt='  %-30.30s  %-12s  %s\n'
     printf "$row_fmt" "NAME" "TYPE" "ID"
     while IFS=$'\t' read -r id name; do
       [[ -n "$id" ]] || continue
       printf "$row_fmt" "$name" "Organization" "$id"
     done <<< "$orgs_tsv"
+    while IFS=$'\t' read -r id name; do
+      [[ -n "$id" ]] || continue
+      printf "$row_fmt" "$name" "Folder" "$id"
+    done <<< "$folders_tsv"
     shown=0
     while IFS=$'\t' read -r name id; do
       [[ -n "$id" ]] || continue
@@ -156,35 +173,51 @@ if (( scope_count == 0 )); then
   else
     info "  (nothing listed: you may lack resourcemanager.projects.list, or have no projects)"
   fi
+
+  # Only offer scopes that exist for this account: no folders -> no folder option, no
+  # organization (e.g. a personal account) -> projects only, and then no menu at all.
+  options=(projects)
+  (( folder_count > 0 )) && options+=(folder)
+  (( org_count > 0 )) && options+=(organization)
+
+  scope="projects"
+  if (( ${#options[@]} > 1 )); then
+    info ""
+    info "${BOLD}What should Mitigata scan?${RESET}"
+    for i in "${!options[@]}"; do
+      case "${options[$i]}" in
+        projects)     info "  $((i + 1))) One or more projects" ;;
+        folder)       info "  $((i + 1))) Every project under a folder" ;;
+        organization) info "  $((i + 1))) Every project in the organization" ;;
+      esac
+    done
+    read -r -p "Choose 1-${#options[@]}: " choice
+    [[ "$choice" =~ ^[0-9]+$ ]] && (( choice >= 1 && choice <= ${#options[@]} )) || die "Invalid choice."
+    scope="${options[$((choice - 1))]}"
+  fi
+
   info ""
-  info "${BOLD}What should Mitigata scan?${RESET}"
-  info "  1) One or more projects"
-  info "  2) Every project under a folder"
-  info "  3) Every project in the organization"
-  read -r -p "Choose 1-3: " choice
-  case "$choice" in
-    1)
+  case "$scope" in
+    projects)
       current="$(gcloud config get-value project 2>/dev/null)"
       read -r -p "Project ids, comma-separated [${current}]: " PROJECTS_ARG
       PROJECTS_ARG="${PROJECTS_ARG:-$current}"
       [[ -n "$PROJECTS_ARG" ]] || die "No project given."
       ;;
-    2)
-      gcloud resource-manager folders list --organization="$(gcloud organizations list --format='value(name)' --limit=1 2>/dev/null)" \
-        --format='table(name.basename():label=FOLDER_ID, displayName)' 2>/dev/null || true
-      read -r -p "Folder id: " FOLDER
+    folder)
+      default_folder=""
+      (( folder_count == 1 )) && default_folder="$(printf '%s' "$folders_tsv" | cut -f1 | head -1)"
+      read -r -p "Folder id (from the list above)${default_folder:+ [$default_folder]}: " FOLDER
+      FOLDER="${FOLDER:-$default_folder}"
       [[ "$FOLDER" =~ ^[0-9]+$ ]] || die "Folder id must be numeric."
       ;;
-    3)
-      gcloud organizations list --format='table(name.basename():label=ORG_ID, displayName)' 2>/dev/null || true
-      orgs="$(gcloud organizations list --format='value(name.basename())' 2>/dev/null || true)"
+    organization)
       default_org=""
-      [[ -n "$orgs" && "$(printf '%s\n' "$orgs" | wc -l)" -eq 1 ]] && default_org="$orgs"
-      read -r -p "Organization id${default_org:+ [$default_org]}: " ORG
+      (( org_count == 1 )) && default_org="$(printf '%s' "$orgs_tsv" | cut -f1 | head -1)"
+      read -r -p "Organization id (from the list above)${default_org:+ [$default_org]}: " ORG
       ORG="${ORG:-$default_org}"
       [[ "$ORG" =~ ^[0-9]+$ ]] || die "Organization id must be numeric."
       ;;
-    *) die "Invalid choice." ;;
   esac
 fi
 
