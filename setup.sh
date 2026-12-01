@@ -134,14 +134,27 @@ fi
 if (( scope_count == 0 )); then
   [[ -t 0 ]] || die "No scope given and no terminal for the menu. Pass --project, --folder or --organization."
   info ""
-  info "${BOLD}Projects you (${ACTIVE_ACCOUNT}) can see:${RESET}"
-  project_table="$(gcloud projects list --filter="lifecycleState=ACTIVE" --sort-by=projectId --limit=100 \
-    --format='table(projectId:label=PROJECT_ID, name:label=NAME, parent.type:label=PARENT, parent.id:label=PARENT_ID)' 2>/dev/null || true)"
-  if [[ -n "$project_table" ]]; then
-    printf '%s\n' "$project_table"
-    (( $(printf '%s\n' "$project_table" | wc -l) > 100 )) && info "(first 100 shown)"
+  info "${BOLD}What you (${ACTIVE_ACCOUNT}) can see:${RESET}"
+  # Printed by hand: gcloud's table printer switches to "KEY: value" blocks when output is captured
+  # or the terminal is narrow, which is unreadable for a list like this.
+  orgs_tsv="$(gcloud organizations list --format='value(name.basename(),displayName)' 2>/dev/null || true)"
+  projects_tsv="$(gcloud projects list --filter="lifecycleState=ACTIVE" --sort-by=name,projectId --limit=101 \
+    --format='value(name,projectId)' 2>/dev/null || true)"
+  if [[ -n "$orgs_tsv$projects_tsv" ]]; then
+    row_fmt='  %-30.30s  %-12s  %s\n'
+    printf "$row_fmt" "NAME" "TYPE" "ID"
+    while IFS=$'\t' read -r id name; do
+      [[ -n "$id" ]] || continue
+      printf "$row_fmt" "$name" "Organization" "$id"
+    done <<< "$orgs_tsv"
+    shown=0
+    while IFS=$'\t' read -r name id; do
+      [[ -n "$id" ]] || continue
+      (( ++shown > 100 )) && { info "  (first 100 projects shown)"; break; }
+      printf "$row_fmt" "$name" "Project" "$id"
+    done <<< "$projects_tsv"
   else
-    info "  (none listed: you may lack resourcemanager.projects.list, or have no projects)"
+    info "  (nothing listed: you may lack resourcemanager.projects.list, or have no projects)"
   fi
   info ""
   info "${BOLD}What should Mitigata scan?${RESET}"
