@@ -134,6 +134,16 @@ fi
 if (( scope_count == 0 )); then
   [[ -t 0 ]] || die "No scope given and no terminal for the menu. Pass --project, --folder or --organization."
   info ""
+  info "${BOLD}Projects you (${ACTIVE_ACCOUNT}) can see:${RESET}"
+  project_table="$(gcloud projects list --filter="lifecycleState=ACTIVE" --sort-by=projectId --limit=100 \
+    --format='table(projectId:label=PROJECT_ID, name:label=NAME, parent.type:label=PARENT, parent.id:label=PARENT_ID)' 2>/dev/null || true)"
+  if [[ -n "$project_table" ]]; then
+    printf '%s\n' "$project_table"
+    (( $(printf '%s\n' "$project_table" | wc -l) > 100 )) && info "(first 100 shown)"
+  else
+    info "  (none listed: you may lack resourcemanager.projects.list, or have no projects)"
+  fi
+  info ""
   info "${BOLD}What should Mitigata scan?${RESET}"
   info "  1) One or more projects"
   info "  2) Every project under a folder"
@@ -154,7 +164,11 @@ if (( scope_count == 0 )); then
       ;;
     3)
       gcloud organizations list --format='table(name.basename():label=ORG_ID, displayName)' 2>/dev/null || true
-      read -r -p "Organization id: " ORG
+      orgs="$(gcloud organizations list --format='value(name.basename())' 2>/dev/null || true)"
+      default_org=""
+      [[ -n "$orgs" && "$(printf '%s\n' "$orgs" | wc -l)" -eq 1 ]] && default_org="$orgs"
+      read -r -p "Organization id${default_org:+ [$default_org]}: " ORG
+      ORG="${ORG:-$default_org}"
       [[ "$ORG" =~ ^[0-9]+$ ]] || die "Organization id must be numeric."
       ;;
     *) die "Invalid choice." ;;
